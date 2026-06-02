@@ -2,7 +2,9 @@
 set -eu
 
 if [ -f /app/.container-env ]; then
+  set -a
   . /app/.container-env
+  set +a
 fi
 
 period="${1:-daily}"
