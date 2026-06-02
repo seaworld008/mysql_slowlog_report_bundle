@@ -154,7 +154,7 @@ python mysql_slowlog_analyzer.py ./slow.log --today --out-csv ./slow_today_es.cs
 镜像构建使用 DockerHub 官方 `python:3.11-slim-bookworm` 基础镜像；国内环境默认通过 `APT_MIRROR` / `PIP_INDEX_URL` / `PIP_TRUSTED_HOST` 构建参数加速 apt 和 pip。更详细的启动、手动分析、定时任务和排障请看 [OPERATIONS.md](OPERATIONS.md)。
 
 ### 🚀 一键部署
-适用于生产环境的定时分析和ES集成：
+适用于单机工具化部署、定时分析和可选 ES 集成：
 
 ```bash
 # 1. 下载项目
@@ -185,40 +185,34 @@ docker\scripts\start.bat     # Windows
 ```
 
 ### 📋 自动化任务
-- **每天2点**: 分析当天数据，TOP ${TOP_DAILY}自动写入ES
-- **每周一3点**: 分析最近7天，TOP ${TOP_WEEKLY}写入ES
-- **每月1号4点**: 分析最近30天，TOP ${TOP_MONTHLY}写入ES
-- **配置灵活**: 通过config.env轻松调整TOP数量和路径
+- **每天2点**: 分析当天数据，输出基础汇总和专业 TopN 优化表；如配置 `ES_HOST` 则写入 ES
+- **每周一3点**: 分析最近7天，输出周维度报告
+- **每月1号4点**: 分析最近30天，输出月维度报告
+- **配置简单**: 只保留 `config/config.env` 一套配置，适合工具化使用
 
 ### 🔧 管理命令
 ```bash
 # 查看实时日志
-docker-compose -f docker/docker-compose.yml logs -f
+docker compose -f docker/docker-compose.yml logs -f
 
 # 停止/重启服务
-docker-compose -f docker/docker-compose.yml down
-docker-compose -f docker/docker-compose.yml restart
+docker compose -f docker/docker-compose.yml down
+docker compose -f docker/docker-compose.yml restart
 
-# 手动执行分析
-docker-compose -f docker/docker-compose.yml exec mysql-slowlog-analyzer python mysql_slowlog_analyzer.py /app/slowlogs/*.log --today --top 30
-
-# 多环境部署
-# 开发环境
-docker-compose -f docker/docker-compose.dev.yml up -d
-
-# 生产环境
-docker-compose -f docker/docker-compose.prod.yml up -d
+# 手动执行当天/最近7天/最近30天分析
+docker compose -f docker/docker-compose.yml exec mysql-slowlog-analyzer /app/run-analysis.sh daily
+docker compose -f docker/docker-compose.yml exec mysql-slowlog-analyzer /app/run-analysis.sh weekly
+docker compose -f docker/docker-compose.yml exec mysql-slowlog-analyzer /app/run-analysis.sh monthly
 ```
 
 ### 📝 配置文件说明
-项目现在支持多环境配置，配置文件位于 `config/` 目录：
+项目作为工具只保留一套配置：
 
-```bash
-config/
-├── config.env      # 默认配置（生产环境）
-├── config.dev.env  # 开发环境配置
-└── config.prod.env # 生产环境配置
-```
+| 文件 | 说明 |
+|---|---|
+| `docker/docker-compose.yml` | 唯一 Compose 文件 |
+| `config/config.env` | 唯一环境配置文件 |
+| `config/crontab-config` | 容器内定时任务配置 |
 
 **基本配置项：**
 ```bash

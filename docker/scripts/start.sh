@@ -25,7 +25,7 @@ fi
 # 检查配置文件
 if [ ! -f "config/config.env" ]; then
     echo "❌ 错误: 请先配置config/config.env文件"
-    echo "   请复制config/config.env并修改其中的ES配置"
+    echo "   请创建config/config.env并配置慢日志路径、TOP数量和可选ES参数"
     exit 1
 fi
 
