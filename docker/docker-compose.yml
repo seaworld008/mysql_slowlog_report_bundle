@@ -5,6 +5,12 @@ services:
     build:
       context: ..
       dockerfile: docker/Dockerfile
+      args:
+        # 使用 DockerHub 官方 python 镜像；国内构建通过 apt/pip 镜像加速。
+        APT_MIRROR: ${APT_MIRROR:-https://mirrors.aliyun.com/debian}
+        APT_SECURITY_MIRROR: ${APT_SECURITY_MIRROR:-https://mirrors.aliyun.com/debian-security}
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://mirrors.aliyun.com/pypi/simple/}
+        PIP_TRUSTED_HOST: ${PIP_TRUSTED_HOST:-mirrors.aliyun.com}
     container_name: mysql_slowlog_analyzer
     restart: unless-stopped
     
@@ -20,6 +26,8 @@ services:
       - MIN_TIME=${MIN_TIME:-1.0}
       - JOBS=${JOBS:-4}
       - EXCLUDE_DUMPS=${EXCLUDE_DUMPS:-true}
+      - OUTPUT_RETENTION_DAYS=${OUTPUT_RETENTION_DAYS:-30}
+      - LOG_RETENTION_DAYS=${LOG_RETENTION_DAYS:-7}
       # Elasticsearch配置
       - ES_HOST=${ES_HOST}
       - ES_USER=${ES_USER}
@@ -42,6 +50,13 @@ services:
     # 资源限制
     mem_limit: 2g
     cpus: 2.0
+
+    healthcheck:
+      test: ["CMD", "pgrep", "-x", "cron"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
     
     # 日志配置
     logging:

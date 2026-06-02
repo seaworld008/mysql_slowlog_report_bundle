@@ -32,6 +32,7 @@ slow_*.md
 *.csv
 *.md
 !README.md
+!OPERATIONS.md
 !FINAL_SUMMARY.md
 !KIBANA_DASHBOARD.md
 

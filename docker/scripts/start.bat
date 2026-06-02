@@ -40,13 +40,17 @@ if errorlevel 1 (
 )
 
 REM 检查Docker Compose
-docker-compose --version >nul 2>&1
-if errorlevel 1 (
-    docker compose version >nul 2>&1
-    if errorlevel 1 (
-        echo ❌ 错误: 请先安装Docker Compose
-        pause
-        exit /b 1
+docker compose version >nul 2>&1
+if not errorlevel 1 (
+    set "COMPOSE=docker compose"
+) else (
+    docker-compose --version >nul 2>&1
+    if not errorlevel 1 (
+        set "COMPOSE=docker-compose"
+    ) else (
+      echo ❌ 错误: 请先安装Docker Compose
+      pause
+      exit /b 1
     )
 )
 
@@ -63,11 +67,11 @@ echo └── docker\          # Docker配置目录
 REM 构建并启动服务
 echo.
 echo 构建Docker镜像...
-docker-compose -f docker\docker-compose.yml build
+%COMPOSE% -f docker\docker-compose.yml build
 
 echo.
 echo 启动服务...
-docker-compose -f docker\docker-compose.yml up -d
+%COMPOSE% -f docker\docker-compose.yml up -d
 
 REM 等待服务启动
 echo.
@@ -77,7 +81,7 @@ timeout /t 5 /nobreak >nul
 REM 检查服务状态
 echo.
 echo 服务状态：
-docker-compose -f docker\docker-compose.yml ps
+%COMPOSE% -f docker\docker-compose.yml ps
 
 REM 显示访问信息
 echo.
@@ -98,9 +102,15 @@ echo - 运行日志: .\logs\
 
 echo.
 echo 🔧 常用命令：
-echo - 查看实时日志: docker-compose -f docker\docker-compose.yml logs -f
-echo - 停止服务: docker-compose -f docker\docker-compose.yml down
-echo - 重启服务: docker-compose -f docker\docker-compose.yml restart
+echo - 查看实时日志: %COMPOSE% -f docker\docker-compose.yml logs -f
+echo - 停止服务: %COMPOSE% -f docker\docker-compose.yml down
+echo - 重启服务: %COMPOSE% -f docker\docker-compose.yml restart
+echo - 手动执行当天分析: %COMPOSE% -f docker\docker-compose.yml exec mysql-slowlog-analyzer /app/run-analysis.sh daily
+
+echo.
+echo 🚀 国内构建加速：
+echo - 默认使用 DockerHub 官方 python 镜像 + 阿里云 apt/pip 镜像参数
+echo - 可通过 APT_MIRROR/PIP_INDEX_URL/PIP_TRUSTED_HOST 覆盖
 
 echo.
 echo 📊 ES数据将写入索引: mysql-slowlog-YYYY.MM.DD

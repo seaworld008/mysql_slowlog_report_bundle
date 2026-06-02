@@ -151,6 +151,8 @@ python mysql_slowlog_analyzer.py ./slow.log --today --out-csv ./slow_today_es.cs
 
 ## 🐳 Docker部署（推荐）
 
+镜像构建使用 DockerHub 官方 `python:3.11-slim-bookworm` 基础镜像；国内环境默认通过 `APT_MIRROR` / `PIP_INDEX_URL` / `PIP_TRUSTED_HOST` 构建参数加速 apt 和 pip。更详细的启动、手动分析、定时任务和排障请看 [OPERATIONS.md](OPERATIONS.md)。
+
 ### 🚀 一键部署
 适用于生产环境的定时分析和ES集成：
 
