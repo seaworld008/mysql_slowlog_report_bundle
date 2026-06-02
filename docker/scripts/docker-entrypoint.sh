@@ -12,14 +12,7 @@ mkdir -p /app/logs /app/output /app/slowlogs
 
 # 将 Docker 运行时环境写入文件，供 cron 任务加载。
 # cron 默认不会继承 docker-compose 的 environment/env_file。
-python - <<'PY' > /app/.container-env
-import os
-import shlex
-
-for key, value in os.environ.items():
-    if key and (key[0].isalpha() or key[0] == "_") and all(c.isalnum() or c == "_" for c in key):
-        print(f"export {key}={shlex.quote(value)}")
-PY
+env > /app/.container-env
 chmod 600 /app/.container-env
 
 # 检查环境变量
