@@ -410,6 +410,8 @@ python mysql_slowlog_analyzer.py ./slow.log --today \
 | `logfile` | 必填 | **🔴 必须** | 慢日志路径 |
 | `--out-csv` | `slowlog_summary.csv` | **🟡 推荐** | 导出 CSV，**中文表头默认** |
 | `--out-md` | 无 | 🟢 可选 | 导出 TopN 的 Markdown 表（适合直接贴周报） |
+| `--out-professional-csv` | 无 | **🟡 推荐** | 导出专业慢 SQL 优化 TopN 表，含问题分类、原始 SQL、规范化 SQL、优化建议和验证方式 |
+| `--out-professional-md` | 无 | **🟡 推荐** | 导出专业慢 SQL 优化 TopN Markdown 表，适合直接发给开发团队 |
 | `--top` | `10` | 🟢 可选 | Markdown TopN 行数 |
 | `--lang {zh,en}` | `zh` | **🟡 推荐** | CSV 表头语言，建议明确指定 |
 | `--min-time` | `0.0` | **🟠 重要** | 过滤：仅统计 `Query_time >= N` 的记录，**建议设为2** |
@@ -457,8 +459,20 @@ python mysql_slowlog_analyzer.py slow.log \
 ```bash
 python mysql_slowlog_analyzer.py slow.log \
   --out-csv slow_report.csv --out-md slow_top20.md \
+  --out-professional-csv slow_top30_optimize.csv \
+  --out-professional-md slow_top30_optimize.md \
   --top 20 --lang zh --min-time 2 --exclude-dumps \
   --jobs 8 --loose-start --mark-truncated --stats
+```
+
+#### **🧑‍💻 发给开发优化的专业 Top30 表**
+```bash
+python mysql_slowlog_analyzer.py slow.log \
+  --out-csv slow_summary.csv \
+  --out-professional-csv slow_sql_top30_professional_table.csv \
+  --out-professional-md slow_sql_top30_professional_table.md \
+  --top 30 --lang zh --min-time 1 --exclude-dumps \
+  --jobs 8 --loose-start --stats
 ```
 
 #### **⚡ 大文件智能分析（推荐）**
@@ -487,6 +501,9 @@ python mysql_slowlog_analyzer.py huge_slow.log \
 | 平均锁等待(s) | Lock Time 平均值 | 锁竞争分析 |
 | 扫描行数-总计 / 平均 | Rows_examined 总和与平均值 | 索引效率评估 |
 | 返回行数-总计 / 平均 | Rows_sent 总和与平均值 | 数据量分析 |
+| 影响行数-总计 / 平均 | Rows_affected 总和与平均值 | DML 影响范围分析 |
+| 发送字节-总计 / 平均 | Bytes_sent 总和与平均值 | 网络输出体量分析 |
+| 接收字节-总计 / 平均 | Bytes_received 总和与平均值 | 请求输入体量分析 |
 | 数据库 | 命中样本中最常见的 DB | 库级定位 |
 | 主表 | 简单解析得到的主表名（FROM/UPDATE/INTO） | 表级定位 |
 | 用户@主机 | User@Host 最常见值 | 来源追溯 |
@@ -495,6 +512,18 @@ python mysql_slowlog_analyzer.py huge_slow.log \
 | 首次出现时间 | 第一条命中的时间戳 | 问题出现时间 |
 | 最后出现时间 | 最后一条命中的时间戳 | 持续时间分析 |
 | 含截断样本 | 当 `--mark-truncated` 时标记该指纹是否含有截断样本 | 数据完整性标识 |
+
+### 🧑‍💻 专业 TopN 优化表字段
+`--out-professional-csv` / `--out-professional-md` 会在基础汇总指标之外增加：
+
+| 字段 | 含义 |
+|---|---|
+| 排名 / 优先级 | 按总耗时排序，并按耗时占比、P95、扫描行数和频次分为 P0/P1/P2 |
+| 问题分类 | 自动标注元数据查询高频、JOIN/COUNT 聚合扫描、ORDER BY/LIMIT 索引不足、大范围扫描等类型 |
+| 原始SQL/示例SQL | 该指纹的一条代表 SQL，便于开发复现 |
+| 规范化SQL汇总 | 去除字面量后的同类 SQL 模板，便于按一类问题优化 |
+| 优化建议 | 基于慢日志指标和 SQL 形态生成的索引、SQL 改写、缓存或预聚合建议 |
+| 开发验证方式 | 建议使用 `EXPLAIN FORMAT=JSON` 和 MySQL 8.0+ `EXPLAIN ANALYZE` 对比优化前后指标 |
 
 ---
 

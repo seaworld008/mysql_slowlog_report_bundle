@@ -22,7 +22,6 @@ wheels/
 MANIFEST
 
 # 测试文件
-test_*.py
 debug_*.py
 simple_*.py
 *_test.py

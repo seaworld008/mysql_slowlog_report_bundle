@@ -10,9 +10,8 @@ Parallel MySQL Slow Log Aggregator (robust v2)
 - "Loose start" mode: treat "# Query_time:" as a valid record start when "# Time:" is missing
 - Prints detailed timing and counters with --stats (default on)
 """
-import os, re, sys, argparse, mmap, math, hashlib, time
+import os, re, sys, argparse, mmap, hashlib, time
 from multiprocessing import Pool, cpu_count
-from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 
 try:
@@ -41,6 +40,17 @@ re_string = re.compile(r"('([^'\\]|\\.)*'|\"([^\"\\]|\\.)*\")", flags=re.DOTALL)
 re_numeric = re.compile(r"\b\d+(\.\d+)?\b")
 re_in_list = re.compile(r"\bIN\s*\((?:[^()]*|\([^()]*\))*\)", flags=re.IGNORECASE)
 re_whitespace = re.compile(r"\s+")
+re_kv_metric = re.compile(r"([A-Za-z_]+):\s*([^\s]+)")
+re_user_host = re.compile(r"# User@Host:\s*(.*)")
+re_schema = re.compile(r"# Schema:\s*([^\s]+)", flags=re.IGNORECASE)
+re_admin_command = re.compile(r"^# administrator command:", flags=re.IGNORECASE)
+FLOAT_FIELDS = {"Query_time", "Lock_time"}
+INT_FIELDS = {
+    "Rows_sent", "Rows_examined", "Rows_affected", "Thread_id", "Errno", "Killed",
+    "Bytes_received", "Bytes_sent", "Read_first", "Read_last", "Read_key", "Read_next",
+    "Read_prev", "Read_rnd", "Read_rnd_next", "Sort_merge_passes", "Sort_range_count",
+    "Sort_rows", "Sort_scan_count", "Created_tmp_disk_tables", "Created_tmp_tables",
+}
 
 def normalize_sql(sql: str) -> str:
     """
@@ -73,15 +83,26 @@ def fingerprint(sql: str) -> str:
     return hashlib.md5(normalize_sql(sql).encode("utf-8")).hexdigest()
 
 def extract_main_table(sql: str):
-    m = re.search(r"\bfrom\s+([`\"\w\.\-]+)", sql, flags=re.IGNORECASE)
-    if not m:
-        m = re.search(r"\bupdate\s+([`\"\w\.\-]+)", sql, flags=re.IGNORECASE)
-    if not m:
-        m = re.search(r"\binto\s+([`\"\w\.\-]+)", sql, flags=re.IGNORECASE)
+    patterns = (
+        r"\bfrom\s+([`\"\w\.\-]+)",
+        r"\bupdate\s+([`\"\w\.\-]+)",
+        r"\binto\s+([`\"\w\.\-]+)",
+        r"\bshow\s+(?:full\s+)?columns\s+from\s+([`\"\w\.\-]+)",
+        r"\bdescribe\s+([`\"\w\.\-]+)",
+        r"\bdesc\s+([`\"\w\.\-]+)",
+    )
+    m = None
+    for pattern in patterns:
+        m = re.search(pattern, sql, flags=re.IGNORECASE)
+        if m:
+            break
     return m.group(1).strip("`\"") if m else None
 
 # ---------- Time filtering helpers (Expert Redesign) ----------
-def parse_mysql_time(time_str: str) -> datetime:
+def local_timezone():
+    return datetime.now().astimezone().tzinfo or timezone.utc
+
+def parse_mysql_time(time_str: str, default_tz=None) -> datetime:
     """
     Parse various MySQL slow log time formats to datetime object.
     Optimized for performance and robustness.
@@ -89,12 +110,14 @@ def parse_mysql_time(time_str: str) -> datetime:
     if not time_str:
         return None
     
+    default_tz = default_tz or local_timezone()
     time_str = time_str.strip()
     
     # Fast path: ISO format (most common in modern MySQL)
     try:
-        if 'T' in time_str and ('+' in time_str or 'Z' in time_str):
-            return datetime.fromisoformat(time_str.replace('Z', '+00:00'))
+        if 'T' in time_str:
+            dt = datetime.fromisoformat(time_str.replace('Z', '+00:00'))
+            return dt if dt.tzinfo else dt.replace(tzinfo=default_tz)
     except:
         pass
     
@@ -108,12 +131,13 @@ def parse_mysql_time(time_str: str) -> datetime:
     # MySQL short format with optimized parsing
     try:
         if '-' in time_str:
-            return datetime.strptime(time_str[:19], '%Y-%m-%d %H:%M:%S').replace(tzinfo=timezone.utc)
+            dt = datetime.strptime(time_str[:19], '%Y-%m-%d %H:%M:%S')
+            return dt.replace(tzinfo=default_tz)
         elif len(time_str.split()[0]) == 6:
             dt = datetime.strptime(time_str[:15], '%y%m%d %H:%M:%S')
             if dt.year < 1931:
                 dt = dt.replace(year=dt.year + 100)
-            return dt.replace(tzinfo=timezone.utc)
+            return dt.replace(tzinfo=default_tz)
     except:
         pass
     
@@ -121,7 +145,7 @@ def parse_mysql_time(time_str: str) -> datetime:
 
 def calculate_time_range(days: int) -> tuple:
     """Calculate time range for filtering with timezone awareness."""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(local_timezone())
     
     if days == 0:
         start = now.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -131,6 +155,23 @@ def calculate_time_range(days: int) -> tuple:
         end = now
     
     return start, end
+
+def normalize_dt_for_range(dt: datetime, time_range: tuple) -> datetime:
+    if not dt or not time_range:
+        return dt
+    target_tz = time_range[0].tzinfo or local_timezone()
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=target_tz)
+    return dt.astimezone(target_tz)
+
+def best_entry_time(entry: dict):
+    for key in ("time", "set_timestamp", "start", "end"):
+        val = entry.get(key)
+        if val:
+            dt = parse_mysql_time(str(val))
+            if dt:
+                return dt
+    return None
 
 def smart_time_range_check(file_path: str, time_range: tuple, max_sample_size: int = 10 * 1024 * 1024) -> dict:
     """
@@ -271,18 +312,30 @@ def compute_boundaries(path: str, max_parts: int, loose_start: bool):
     with open(path, "rb") as f:
         mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
         try:
-            starts = set()
+            time_starts = []
+            if mm[:7] == b"# Time:":
+                time_starts.append(0)
+            time_starts.extend(_find_all(mm, b"\n# Time:"))
+
+            starts = set(time_starts)
             if loose_start:
-                if mm[:7] == b"# Time:":
-                    starts.add(0)
-                if mm[:14] == b"# Query_time:":
-                    starts.add(0)
-                starts.update(_find_all(mm, b"\n# Time:"))
-                starts.update(_find_all(mm, b"\n# Query_time:"))
-            else:
-                if mm[:7] == b"# Time:":
-                    starts.add(0)
-                starts.update(_find_all(mm, b"\n# Time:"))
+                # Only treat Query_time as a record boundary when no Time header appears
+                # directly above it. This keeps normal MySQL 5.7/8.x records whole
+                # while still accepting truncated logs that start at Query_time.
+                q_starts = []
+                if mm[:13] == b"# Query_time:":
+                    q_starts.append(0)
+                q_starts.extend(_find_all(mm, b"\n# Query_time:"))
+                for q in q_starts:
+                    prev_newline = mm.rfind(b"\n", 0, max(0, q - 1))
+                    prev_line_start = 0 if prev_newline == -1 else prev_newline + 1
+                    prev_line = mm[prev_line_start:q].strip()
+                    if not (
+                        prev_line.startswith(b"# Time:")
+                        or prev_line.startswith(b"# User@Host:")
+                        or prev_line.startswith(b"# Schema:")
+                    ):
+                        starts.add(q)
             
             starts = sorted(starts)
             if not starts:
@@ -305,6 +358,19 @@ def compute_boundaries(path: str, max_parts: int, loose_start: bool):
             return shards, len(starts), mm.size()
         finally:
             mm.close()
+
+def find_db_context(path: str, start: int, lookback: int = 1024 * 1024):
+    """Find the nearest preceding USE statement so parallel shards keep DB context."""
+    if start <= 0:
+        return None
+    read_start = max(0, start - lookback)
+    with open(path, "rb") as fb:
+        fb.seek(read_start)
+        text = fb.read(start - read_start).decode("utf-8", errors="ignore")
+    matches = list(re.finditer(r"(?im)^\s*use\s+([`\"\w\.\-]+);", text))
+    if not matches:
+        return None
+    return matches[-1].group(1).strip("`\"")
 
 # ---------- Chunk parser ----------
 def parse_chunk(args):
@@ -332,11 +398,12 @@ def parse_chunk(args):
 
     current = {
         "time": None, "user_host": None, "query_time": None, "lock_time": None,
-        "rows_sent": None, "rows_examined": None, "bytes_sent": None, "bytes_received": None,
-        "start": None, "end": None, "db": None, "set_timestamp": None, "thread_id": None, "errno": None,
+        "rows_sent": None, "rows_examined": None, "rows_affected": None,
+        "bytes_sent": None, "bytes_received": None, "start": None, "end": None,
+        "db": None, "set_timestamp": None, "thread_id": None, "errno": None, "killed": None,
     }
     sql_buf = []
-    last_db = None
+    last_db = find_db_context(path, start)
     started = False  # have we seen a record header?
 
     def add_entry(entry, truncated=False):
@@ -360,41 +427,12 @@ def parse_chunk(args):
         
         # Apply time range filtering (optimized)
         if time_range:
-            time_in_range = False
-            # Check primary time source first (most reliable)
-            time_val = entry.get("time")
-            if time_val:
-                dt = parse_mysql_time(str(time_val))
-                if dt:
-                    target_start, target_end = time_range
-                    if dt.tzinfo is None:
-                        dt = dt.replace(tzinfo=timezone.utc)
-                    elif dt.tzinfo != timezone.utc:
-                        dt = dt.astimezone(timezone.utc)
-                    time_in_range = target_start <= dt <= target_end
-            
-            # Fallback to other time sources if needed
-            if not time_in_range:
-                for time_key in ("set_timestamp", "start", "end"):
-                    time_val = entry.get(time_key)
-                    if time_val:
-                        dt = parse_mysql_time(str(time_val))
-                        if dt:
-                            target_start, target_end = time_range
-                            if dt.tzinfo is None:
-                                dt = dt.replace(tzinfo=timezone.utc)
-                            elif dt.tzinfo != timezone.utc:
-                                dt = dt.astimezone(timezone.utc)
-                            if target_start <= dt <= target_end:
-                                time_in_range = True
-                                break
-            
+            dt = normalize_dt_for_range(best_entry_time(entry), time_range)
+            target_start, target_end = time_range
+            time_in_range = bool(dt and target_start <= dt <= target_end)
             if not time_in_range:
                 stats["filtered_time_range"] += 1
                 return
-
-        if truncated and mark_truncated:
-            sql = sql + " /* TRUNCATED */"
 
         fp = fingerprint(sql)
         g = result.get(fp)
@@ -406,11 +444,16 @@ def parse_chunk(args):
                 "sum_lock_time_s": 0.0,
                 "rows_examined_total": 0,
                 "rows_sent_total": 0,
+                "rows_affected_total": 0,
+                "bytes_sent_total": 0,
+                "bytes_received_total": 0,
                 "durations": [],
                 "first_seen": None,
                 "last_seen": None,
+                "first_seen_ts": None,
+                "last_seen_ts": None,
                 "norm_sql": normalize_sql(sql),
-                "example_query": sql[:1500],
+                "example_query": (sql + " /* TRUNCATED */")[:1500] if truncated and mark_truncated else sql[:1500],
                 "db": entry.get("db"),
                 "user_host": entry.get("user_host"),
                 "main_table": extract_main_table(sql),
@@ -438,15 +481,29 @@ def parse_chunk(args):
         if rs is not None:
             try: g["rows_sent_total"] += int(rs)
             except: pass
+        ra = entry.get("rows_affected")
+        if ra is not None:
+            try: g["rows_affected_total"] += int(ra)
+            except: pass
+        bs = entry.get("bytes_sent")
+        if bs is not None:
+            try: g["bytes_sent_total"] += int(bs)
+            except: pass
+        br = entry.get("bytes_received")
+        if br is not None:
+            try: g["bytes_received_total"] += int(br)
+            except: pass
 
-        # update times by raw string compare
-        for key in ("time","start","end","set_timestamp"):
-            val = entry.get(key)
-            if not val: continue
-            if g["first_seen"] is None or str(val) < str(g["first_seen"]):
-                g["first_seen"] = val
-            if g["last_seen"] is None or str(val) > str(g["last_seen"]):
-                g["last_seen"] = val
+        entry_dt = best_entry_time(entry)
+        if entry_dt:
+            entry_ts = entry_dt.timestamp()
+            display_time = entry_dt.isoformat()
+            if g["first_seen_ts"] is None or entry_ts < g["first_seen_ts"]:
+                g["first_seen_ts"] = entry_ts
+                g["first_seen"] = display_time
+            if g["last_seen_ts"] is None or entry_ts > g["last_seen_ts"]:
+                g["last_seen_ts"] = entry_ts
+                g["last_seen"] = display_time
 
     def flush(truncated=False):
         nonlocal current, sql_buf, last_db, started
@@ -459,6 +516,7 @@ def parse_chunk(args):
             stats["parsed_records"] += 1
         current = {k: None for k in current}
         sql_buf = []
+        started = False
 
     for l in text:
         if l.startswith("# Time:"):
@@ -468,6 +526,17 @@ def parse_chunk(args):
             started = True
             current["time"] = l.split("# Time:",1)[1].strip()
             continue
+        m_user = re_user_host.match(l)
+        if m_user:
+            current["user_host"] = m_user.group(1).strip()
+            continue
+        m_schema = re_schema.match(l)
+        if m_schema:
+            schema = m_schema.group(1).strip()
+            if schema and schema != "None":
+                current["db"] = schema
+                last_db = schema
+            continue
         if l.startswith("# Query_time:"):
             stats["qtime_lines"] += 1
             # In loose mode, if we haven't seen a start yet, treat this as a header start
@@ -475,18 +544,16 @@ def parse_chunk(args):
                 if sql_buf:
                     flush(truncated=False)
                 started = True
-            qt = re.search(r"Query_time:\s*([\d\.]+)", l)
-            lt = re.search(r"Lock_time:\s*([\d\.]+)", l)
-            rs = re.search(r"Rows_sent:\s*(\d+)", l)
-            rexa = re.search(r"Rows_examined:\s*(\d+)", l)
-            st = re.search(r"Start:\s*([^\s]+)", l)
-            en = re.search(r"End:\s*([^\s]+)", l)
-            if qt: current["query_time"] = float(qt.group(1))
-            if lt: current["lock_time"] = float(lt.group(1))
-            if rs: current["rows_sent"] = int(rs.group(1))
-            if rexa: current["rows_examined"] = int(rexa.group(1))
-            if st: current["start"] = st.group(1)
-            if en: current["end"] = en.group(1)
+            for key, val in re_kv_metric.findall(l):
+                target = key.lower()
+                if key in FLOAT_FIELDS:
+                    try: current[target] = float(val)
+                    except ValueError: pass
+                elif key in INT_FIELDS:
+                    try: current[target] = int(val)
+                    except ValueError: pass
+                elif key in ("Start", "End"):
+                    current[target] = val
             continue
         m_use = re.match(r"\s*use\s+([`\"\w\.\-]+);", l, flags=re.IGNORECASE)
         if m_use:
@@ -499,6 +566,9 @@ def parse_chunk(args):
             if m:
                 current["set_timestamp"] = m.group(1)
             continue
+        if re_admin_command.match(l):
+            sql_buf.append(l[2:].strip() if l.startswith("# ") else l.strip())
+            continue
         if l.startswith("# "):
             continue
         if not l.strip():
@@ -507,8 +577,10 @@ def parse_chunk(args):
 
     # tail flush: if we were inside a record, mark as possibly truncated
     if sql_buf:
-        stats["truncated_records"] += 1
-        flush(truncated=True)
+        truncated = bool(started and text and not text[-1].rstrip().endswith(";"))
+        if truncated:
+            stats["truncated_records"] += 1
+        flush(truncated=truncated)
 
     return result, stats
 
@@ -533,9 +605,14 @@ def merge_results(parts):
                     "sum_lock_time_s": g["sum_lock_time_s"],
                     "rows_examined_total": g["rows_examined_total"],
                     "rows_sent_total": g["rows_sent_total"],
+                    "rows_affected_total": g["rows_affected_total"],
+                    "bytes_sent_total": g["bytes_sent_total"],
+                    "bytes_received_total": g["bytes_received_total"],
                     "durations": list(g["durations"]),
                     "first_seen": g["first_seen"],
                     "last_seen": g["last_seen"],
+                    "first_seen_ts": g["first_seen_ts"],
+                    "last_seen_ts": g["last_seen_ts"],
                     "norm_sql": g["norm_sql"],
                     "example_query": g["example_query"],
                     "db": g["db"],
@@ -550,10 +627,15 @@ def merge_results(parts):
                 t["sum_lock_time_s"] += g["sum_lock_time_s"]
                 t["rows_examined_total"] += g["rows_examined_total"]
                 t["rows_sent_total"] += g["rows_sent_total"]
+                t["rows_affected_total"] += g["rows_affected_total"]
+                t["bytes_sent_total"] += g["bytes_sent_total"]
+                t["bytes_received_total"] += g["bytes_received_total"]
                 t["durations"].extend(g["durations"])
-                if g["first_seen"] and (t["first_seen"] is None or str(g["first_seen"]) < str(t["first_seen"])):
+                if g["first_seen_ts"] is not None and (t["first_seen_ts"] is None or g["first_seen_ts"] < t["first_seen_ts"]):
+                    t["first_seen_ts"] = g["first_seen_ts"]
                     t["first_seen"] = g["first_seen"]
-                if g["last_seen"] and (t["last_seen"] is None or str(g["last_seen"]) > str(t["last_seen"])):
+                if g["last_seen_ts"] is not None and (t["last_seen_ts"] is None or g["last_seen_ts"] > t["last_seen_ts"]):
+                    t["last_seen_ts"] = g["last_seen_ts"]
                     t["last_seen"] = g["last_seen"]
                 if g.get("has_truncated"):
                     t["has_truncated"] = True
@@ -572,6 +654,9 @@ def build_dataframe(agg):
         avg_lock = g["sum_lock_time_s"]/g["samples"] if g["samples"] else np.nan
         rows_examined_avg = g["rows_examined_total"]/g["samples"] if g["samples"] else np.nan
         rows_sent_avg = g["rows_sent_total"]/g["samples"] if g["samples"] else np.nan
+        rows_affected_avg = g["rows_affected_total"]/g["samples"] if g["samples"] else np.nan
+        bytes_sent_avg = g["bytes_sent_total"]/g["samples"] if g["samples"] else np.nan
+        bytes_received_avg = g["bytes_received_total"]/g["samples"] if g["samples"] else np.nan
         rows.append({
             "fingerprint": fp,
             "samples": g["samples"],
@@ -584,6 +669,12 @@ def build_dataframe(agg):
             "rows_examined_avg": rows_examined_avg,
             "rows_sent_total": g["rows_sent_total"],
             "rows_sent_avg": rows_sent_avg,
+            "rows_affected_total": g["rows_affected_total"],
+            "rows_affected_avg": rows_affected_avg,
+            "bytes_sent_total": g["bytes_sent_total"],
+            "bytes_sent_avg": bytes_sent_avg,
+            "bytes_received_total": g["bytes_received_total"],
+            "bytes_received_avg": bytes_received_avg,
             "first_seen": g["first_seen"],
             "last_seen": g["last_seen"],
             "example_query": g["example_query"],
@@ -623,6 +714,12 @@ def rename_columns(df: "pd.DataFrame", lang: str) -> "pd.DataFrame":
         "rows_examined_avg": "扫描行数-平均",
         "rows_sent_total": "返回行数-总计",
         "rows_sent_avg": "返回行数-平均",
+        "rows_affected_total": "影响行数-总计",
+        "rows_affected_avg": "影响行数-平均",
+        "bytes_sent_total": "发送字节-总计",
+        "bytes_sent_avg": "发送字节-平均",
+        "bytes_received_total": "接收字节-总计",
+        "bytes_received_avg": "接收字节-平均",
         "db": "数据库",
         "main_table": "主表",
         "user_host": "用户@主机",
@@ -635,6 +732,7 @@ def rename_columns(df: "pd.DataFrame", lang: str) -> "pd.DataFrame":
     out = df.rename(columns={k:v for k,v in col_map.items() if k in df.columns}).copy()
     order = ["指纹","样本数","总耗时(s)","平均耗时(s)","P95耗时(s)","最大耗时(s)","总耗时占比(%)","次数占比(%)",
              "平均锁等待(s)","扫描行数-总计","扫描行数-平均","返回行数-总计","返回行数-平均",
+             "影响行数-总计","影响行数-平均","发送字节-总计","发送字节-平均","接收字节-总计","接收字节-平均",
              "数据库","主表","用户@主机","规范化SQL","示例SQL","首次出现时间","最后出现时间","含截断样本"]
     cols = [c for c in order if c in out.columns] + [c for c in out.columns if c not in order]
     return out[cols]
@@ -659,6 +757,174 @@ def write_markdown(df, out_md, top):
             p95v, float(row["max_time_s"]), row.get("time_share_pct",""), row.get("main_table","") or "",
             row.get("db","") or "", row["fingerprint"], norm_short
         ))
+    with open(out_md, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+
+def _compact_text(value, limit=420):
+    text = " ".join(str(value or "").replace("\r", " ").replace("\n", " ").split())
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+def _md_escape(value):
+    return str(value).replace("\r", " ").replace("\n", " ").replace("|", "\\|")
+
+def classify_slow_sql(row) -> str:
+    sql = str(row.get("norm_sql", "") or "").lower()
+    samples = float(row.get("samples", 0) or 0)
+    avg_rows = float(row.get("rows_examined_avg", 0) or 0)
+    p95 = float(row.get("p95_time_s", 0) or 0)
+    if sql.startswith(("show columns", "describe", "desc ")):
+        return "元数据查询高频"
+    if "count(" in sql and (" join " in sql or " left join " in sql):
+        return "JOIN/COUNT 聚合扫描"
+    if " join " in sql or " left join " in sql:
+        return "多表 JOIN 扫描"
+    if "order by" in sql and "limit" in sql:
+        return "ORDER BY/LIMIT 索引不足"
+    if avg_rows >= 100000:
+        return "大范围扫描/疑似缺索引"
+    if samples >= 1000:
+        return "高频查询/缓存或索引优化"
+    if p95 >= 10:
+        return "尾延迟高/执行计划波动"
+    return "常规慢查询"
+
+def slow_sql_priority(row) -> str:
+    share = float(row.get("time_share_pct", 0) or 0)
+    p95 = float(row.get("p95_time_s", 0) or 0)
+    avg_rows = float(row.get("rows_examined_avg", 0) or 0)
+    samples = float(row.get("samples", 0) or 0)
+    if share >= 5 or p95 >= 20 or avg_rows >= 500000:
+        return "P0"
+    if share >= 1 or p95 >= 5 or samples >= 1000 or avg_rows >= 50000:
+        return "P1"
+    return "P2"
+
+def slow_sql_recommendation(row) -> str:
+    sql = str(row.get("norm_sql", "") or "").lower()
+    table = str(row.get("main_table", "") or "相关表")
+    category = classify_slow_sql(row)
+    samples = float(row.get("samples", 0) or 0)
+    avg_rows = float(row.get("rows_examined_avg", 0) or 0)
+    suggestions = []
+
+    if category == "元数据查询高频":
+        suggestions.extend([
+            "生产请求链路不要反复执行 SHOW COLUMNS/DESC，表结构应在应用启动时缓存",
+            "检查 ORM/框架是否开启字段自动探测、schema sync、debug 校验；关闭或改为定时刷新",
+        ])
+    elif table == "bmxt_recruit_students":
+        suggestions.extend([
+            "针对 school_id + id 倒序/范围取数建立或确认复合索引 (school_id, id)，让 ORDER BY id DESC LIMIT 1 直接走索引",
+            "招生批次/学期类高频查询建议业务缓存，避免每次请求查库",
+        ])
+    elif table == "bmxt_jxgl_leaver_message":
+        suggestions.extend([
+            "jml 建议评估复合索引 (status,type,`table`,people_id,id)，jnt 建议评估 (notice_id,person_type)",
+            "确认 LEFT JOIN 是否必须；若业务允许改 INNER JOIN，可减少无效匹配；ORDER BY id DESC LIMIT 1 要避免 filesort",
+        ])
+    elif table == "bmxt_sms":
+        suggestions.extend([
+            "验证码查询建议评估复合索引 (mobile,event,code,times,createtime) 或 (mobile,event,createtime)，等值列在前、范围列在后",
+            "查询最新验证码场景如有 ORDER BY id DESC，评估 (mobile,event,id) 或 (mobile,event,createtime,id)",
+        ])
+    elif table == "bmxt_apply_order":
+        suggestions.extend([
+            "围绕 school_id/status/delete_status/recruit_students_id/class_id/uid 等条件做 EXPLAIN，按最高扫描分支补复合索引",
+            "COUNT/JOIN 列表统计建议拆分查询、预聚合或维护统计表，避免实时扫大表",
+        ])
+    elif table == "bmxt_user":
+        suggestions.extend([
+            "按 school_id+student_number、school_id+id、idcard/name 等实际 WHERE 条件评估复合索引",
+            "避免隐式类型转换和函数包裹索引列；高频用户基础信息建议加 Redis/本地缓存",
+        ])
+    elif table == "bmxt_jxgl_student_class_sign":
+        suggestions.extend([
+            "COUNT 子查询扫描行数极高，优先给 jscs 过滤列和 JOIN 列补组合索引",
+            "统计类接口建议异步化或落统计表，不建议用户请求时实时多表聚合",
+        ])
+    elif table == "bmxt_jxgl_notice_total":
+        suggestions.extend([
+            "按 school_id、people_id、person_type、type/status、notice_id、`table` 等条件评估复合索引",
+            "通知读取场景建议按用户维度缓存最新/未读结果，减少重复查询",
+        ])
+    elif "order by" in sql and "limit" in sql:
+        suggestions.append(f"为 {table} 的 WHERE 等值列 + ORDER BY 列建立同向复合索引，目标是消除 filesort")
+    elif "count(" in sql:
+        suggestions.append("COUNT 查询先补过滤列索引；数据量大时考虑统计表、物化结果或延迟计算总数")
+    elif avg_rows >= 10000:
+        suggestions.append("平均扫描行数偏高，先用 EXPLAIN FORMAT=JSON/EXPLAIN ANALYZE 定位未命中索引的 WHERE/JOIN 条件")
+    else:
+        suggestions.append("先执行 EXPLAIN，确认 key、rows、filtered、Extra；目标是降低 rows examined 并消除 temporary/filesort")
+
+    if samples >= 1000 and category != "元数据查询高频":
+        suggestions.append("执行频次高，除索引外建议增加缓存、请求合并或去重调用")
+    return "；".join(dict.fromkeys(suggestions))
+
+def build_professional_topn_report(df, top=30):
+    if df is None or df.empty:
+        return pd.DataFrame()
+    rows = []
+    source = df.sort_values(["total_time_s", "samples"], ascending=[False, False]).head(top).reset_index(drop=True)
+    for idx, row in source.iterrows():
+        row_dict = row.to_dict()
+        rows.append({
+            "排名": idx + 1,
+            "优先级": slow_sql_priority(row_dict),
+            "问题分类": classify_slow_sql(row_dict),
+            "指纹": row.get("fingerprint", ""),
+            "数据库": row.get("db", "") or "",
+            "主表": row.get("main_table", "") or "",
+            "用户@主机": row.get("user_host", "") or "",
+            "样本数": int(row.get("samples", 0) or 0),
+            "总耗时(s)": round(float(row.get("total_time_s", 0) or 0), 6),
+            "平均耗时(s)": round(float(row.get("avg_time_s", 0) or 0), 6),
+            "P95耗时(s)": round(float(row.get("p95_time_s", 0) or 0), 6),
+            "最大耗时(s)": round(float(row.get("max_time_s", 0) or 0), 6),
+            "总耗时占比(%)": round(float(row.get("time_share_pct", 0) or 0), 6),
+            "次数占比(%)": round(float(row.get("count_share_pct", 0) or 0), 6),
+            "平均锁等待(s)": round(float(row.get("avg_lock_time_s", 0) or 0), 6),
+            "扫描行数-总计": int(row.get("rows_examined_total", 0) or 0),
+            "扫描行数-平均": round(float(row.get("rows_examined_avg", 0) or 0), 6),
+            "返回行数-总计": int(row.get("rows_sent_total", 0) or 0),
+            "返回行数-平均": round(float(row.get("rows_sent_avg", 0) or 0), 6),
+            "发送字节-平均": round(float(row.get("bytes_sent_avg", 0) or 0), 6),
+            "接收字节-平均": round(float(row.get("bytes_received_avg", 0) or 0), 6),
+            "首次出现时间": row.get("first_seen", "") or "",
+            "最后出现时间": row.get("last_seen", "") or "",
+            "原始SQL/示例SQL": _compact_text(row.get("example_query", ""), 520),
+            "规范化SQL汇总": _compact_text(row.get("norm_sql", ""), 420),
+            "优化建议": slow_sql_recommendation(row_dict),
+            "开发验证方式": "EXPLAIN FORMAT=JSON；MySQL 8.0+ 建议 EXPLAIN ANALYZE；对比优化前后 rows examined、P95、总耗时占比、Extra 是否仍有 Using temporary/filesort",
+        })
+    return pd.DataFrame(rows)
+
+def write_professional_markdown(report_df, out_md, source_name="slowlog_summary.csv"):
+    lines = [
+        "# 慢 SQL 汇总优化 TOP 清单（专业表格版）",
+        "",
+        f"- 数据来源：`{source_name}`",
+        "- 汇总口径：按 SQL 指纹/规范化 SQL 聚合，按 `总耗时(s)` 降序",
+        "",
+    ]
+    if report_df is None or report_df.empty:
+        lines.append("（无数据）")
+    else:
+        headers = list(report_df.columns)
+        numeric_headers = {
+            "排名", "样本数", "总耗时(s)", "平均耗时(s)", "P95耗时(s)", "最大耗时(s)",
+            "总耗时占比(%)", "次数占比(%)", "平均锁等待(s)", "扫描行数-总计",
+            "扫描行数-平均", "返回行数-总计", "返回行数-平均", "发送字节-平均", "接收字节-平均",
+        }
+        lines.append("| " + " | ".join(headers) + " |")
+        lines.append("| " + " | ".join("---:" if h in numeric_headers else "---" for h in headers) + " |")
+        for _, row in report_df.iterrows():
+            values = []
+            for h in headers:
+                value = row[h]
+                if h == "指纹":
+                    value = f"`{value}`"
+                values.append(_md_escape(value))
+            lines.append("| " + " | ".join(values) + " |")
     with open(out_md, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
 
@@ -902,6 +1168,8 @@ def main():
     ap.add_argument("logfile", help="path to MySQL slow log")
     ap.add_argument("--out-csv", default="slowlog_summary.csv")
     ap.add_argument("--out-md", default=None)
+    ap.add_argument("--out-professional-csv", default=None, help="export professional TopN optimization table as CSV")
+    ap.add_argument("--out-professional-md", default=None, help="export professional TopN optimization table as Markdown")
     ap.add_argument("--top", type=int, default=10)
     ap.add_argument("--lang", default="zh", choices=["zh","en"])
     ap.add_argument("--min-time", type=float, default=0.0)
@@ -1057,6 +1325,14 @@ def main():
     if args.out_md:
         write_markdown(df, args.out_md, args.top)
         print("已保存 Markdown:", args.out_md)
+    if args.out_professional_csv or args.out_professional_md:
+        professional_df = build_professional_topn_report(df, args.top)
+        if args.out_professional_csv:
+            professional_df.to_csv(args.out_professional_csv, index=False, encoding="utf-8-sig")
+            print("已保存专业优化 CSV:", args.out_professional_csv)
+        if args.out_professional_md:
+            write_professional_markdown(professional_df, args.out_professional_md, os.path.basename(args.out_csv))
+            print("已保存专业优化 Markdown:", args.out_professional_md)
     
     # Elasticsearch integration
     es_result = None
