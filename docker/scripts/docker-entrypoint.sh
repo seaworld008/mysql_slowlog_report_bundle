@@ -1,4 +1,5 @@
-#!/bin/bash
+#!/bin/sh
+set -eu
 
 # MySQL慢日志分析工具 - Docker启动脚本
 echo "========================================="
@@ -9,9 +10,17 @@ echo "========================================="
 # 创建必要的目录
 mkdir -p /app/logs /app/output /app/slowlogs
 
-# 启动cron服务
-echo "启动定时任务服务..."
-service cron start
+# 将 Docker 运行时环境写入文件，供 cron 任务加载。
+# cron 默认不会继承 docker-compose 的 environment/env_file。
+python - <<'PY' > /app/.container-env
+import os
+import shlex
+
+for key, value in os.environ.items():
+    if key and (key[0].isalpha() or key[0] == "_") and all(c.isalnum() or c == "_" for c in key):
+        print(f"export {key}={shlex.quote(value)}")
+PY
+chmod 600 /app/.container-env
 
 # 检查环境变量
 echo "当前环境配置："
@@ -38,19 +47,11 @@ echo "- 定时任务已配置并启动"
 echo "- 日志目录: /app/logs"
 echo "- 输出目录: /app/output"
 echo "- 慢日志目录: /app/slowlogs"
-if [ -n "$ES_HOST" ]; then
+if [ -n "${ES_HOST:-}" ]; then
     echo "- Elasticsearch: $ES_HOST"
 fi
 echo "========================================="
 
-# 保持容器运行并监控日志
-echo "开始监控日志输出..."
-while true; do
-    # 检查是否有新日志文件
-    if ls /app/logs/*.log 1> /dev/null 2>&1; then
-        tail -f /app/logs/*.log
-        break
-    fi
-    echo "$(date '+%Y-%m-%d %H:%M:%S') - 等待日志文件生成..."
-    sleep 30
-done
+# 前台运行 cron，Docker 日志保持可见且健康检查更可靠。
+echo "启动定时任务服务..."
+exec cron -f
